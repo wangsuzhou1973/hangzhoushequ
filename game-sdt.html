@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>逸物坊 - 去中心化备用领取通道</title>
+    <style>
+        :root { --primary: #6b38fb; --bg: #f5f7fa; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background-color: var(--bg); margin: 0; padding: 15px; display: flex; justify-content: center; align-items: flex-start; min-height: 100vh; box-sizing: border-box; }
+        .card { background: white; border-radius: 16px; padding: 24px; width: 100%; max-width: 420px; box-shadow: 0 4px 20px rgba(0,0,0,0.05); text-align: center; margin-top: 10vh; }
+        .logo { font-size: 24px; font-weight: bold; color: var(--primary); margin-bottom: 5px; display: flex; justify-content: center; align-items: center; gap: 8px; }
+        .subtitle { color: #888; font-size: 13px; margin-bottom: 25px; }
+        
+        .cycle-selector { display: flex; background: #f0f0f0; border-radius: 10px; padding: 4px; margin-bottom: 20px; }
+        .cycle-btn { flex: 1; padding: 10px; border: none; background: transparent; border-radius: 8px; font-size: 15px; font-weight: bold; color: #666; cursor: pointer; transition: all 0.2s; }
+        .cycle-btn.active { background: white; color: var(--primary); box-shadow: 0 2px 6px rgba(0,0,0,0.1); }
+
+        .info-box { background: #f9f9ff; border: 1px solid #e8e8ff; border-radius: 12px; padding: 16px; margin-bottom: 20px; text-align: left; }
+        .info-row { display: flex; justify-content: space-between; margin-bottom: 12px; font-size: 14px; color: #555; }
+        .info-row:last-child { margin-bottom: 0; }
+        .info-row span:last-child { font-weight: bold; color: #333; }
+        .highlight-amount { color: var(--primary) !important; font-size: 18px; }
+        
+        button.action-btn { width: 100%; padding: 16px; font-size: 16px; border: none; border-radius: 12px; cursor: pointer; font-weight: bold; transition: all 0.3s; display: flex; justify-content: center; align-items: center; gap: 8px; }
+        #connectBtn { background-color: #333; color: white; }
+        #claimBtn { background-color: var(--primary); color: white; box-shadow: 0 4px 12px rgba(107, 56, 251, 0.3); }
+        button:disabled { background-color: #ccc !important; cursor: not-allowed; box-shadow: none !important; }
+        
+        .status { margin-top: 15px; font-size: 13px; color: #d93025; word-break: break-all; line-height: 1.5; }
+        .success { color: #188038; }
+        
+        .loading { display: none; margin-top: 20px; color: var(--primary); font-weight: bold; }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/ethers/6.7.0/ethers.umd.min.js"></script>
+</head>
+<body>
+
+    <div class="card">
+        <div class="logo">🕊️ 逸物坊</div>
+        <div class="subtitle">去中心化资产备用领取通道 (基于 BSC 智能合约)</div>
+
+        <div class="cycle-selector">
+            <button class="cycle-btn active" data-cycle="1">周期 #1</button>
+            <button class="cycle-btn" data-cycle="2">周期 #2</button>
+        </div>
+
+        <button id="connectBtn" class="action-btn">连接钱包</button>
+
+        <div class="info-box" id="dataBox" style="display: none;">
+            <div class="info-row">
+                <span>当前地址:</span>
+                <span id="userAddr">未连接</span>
+            </div>
+            <div class="info-row">
+                <span>我的被套金额:</span>
+                <span id="orderAmountDisplay">0.00 U</span>
+            </div>
+            <div class="info-row" style="margin-top: 8px; border-top: 1px dashed #ddd; padding-top: 12px;">
+                <span>当前待领补偿:</span>
+                <span id="claimableAmount" class="highlight-amount">0.000000 SDT</span>
+            </div>
+            <div class="info-row" style="margin-top: 8px;">
+                <span>领取手续费:</span>
+                <span style="color:#d93025">0.005 BNB</span>
+            </div>
+        </div>
+
+        <button id="claimBtn" class="action-btn" style="display: none;" disabled>一键领取</button>
+        
+        <div id="status" class="status"></div>
+        <div id="loading" class="loading">正在本地构建 Merkle Tree 及 Proof 数据，请稍候...</div>
+    </div>
+
+    <script>
+        // ================= 基础配置 =================
+        const CONTRACT_ADDRESS = "0x5Fa4b57e0E7c24DE3A6971F931EF026FDA338a5E"; // 补偿合约地址
+        const CLAIM_FEE = "0.005"; // 手续费 BNB
+        
+        const ABI = [
+            "function getRemainingClaimable(uint256 _cycleId, uint256 _orderAmount) external view returns (uint256)",
+            "function claimCompensation(uint256 _cycleId, bytes32[] calldata _merkleProof, uint256 _orderAmount, uint256 _claimAmount) external payable"
+        ];
+
+        // 118 位会员原始数据 (只保留地址和金额)
+        const RAW_DATA = [
+            ["0x12025bb8fb896ca95c4fb16a59c379b8e15314f1", "88.83"],
+            ["0x6c3c4dd235375f5264bca61fe821e2656daea8cf", "88.85"],
+            ["0x98b474e0feb631c70842d0df003e57f8c5359156", "88.83"],
+            ["0xcfd702fbb7d8c3ac55619f1ea3989bada8917eec", "1455.51"],
+            ["0xd9c24c1be8586db5917d14f42004a6d99af37aef", "2938.72"],
+            ["0x86130d0481fca398c2920dc95a4618bbc3884881", "882.96"],
+            ["0x1b1e1cd49bf885ed82a7650ef82966859718bc85", "88.85"],
+            ["0x40a4dd0b0b8347d301dd48ee2afe16ec4e2dba90", "752.14"],
+            ["0x7f91f372386928f6a100e576b05cd58c672ae42b", "86.25"],
+            ["0x2eeb3b6e006ad4fc86552e3213d142cc4278f99a", "5121.25"],
+            ["0xcfe5853ecf10012912fb978e75d7adb8cb791a5c", "165.85"],
+            ["0x0941b6dcf4917528b8325f8e345fac91ceeabe07", "5824.26"],
+            ["0x34b140126cb56c5023c0f259a396207954e8126e", "4479.95"],
+            ["0x241d06fa1e883b4408e69c20e76602b535bc7209", "4882.09"],
+            ["0x0fb8f3e7c96a16cf2dea16f4904f65631c8cb8ae", "5171.72"],
+            ["0xec34bda0d1023cfa505e9bd239a06e2e2795c190", "1951.14"],
+            ["0x323f2eb44013e67e4f3de3a691d39dc01acfd18c", "1498.45"],
+            ["0xae587c231fc61b2866623cae967a97a8c21fd47c", "1011.24"],
+            ["0x6bdfc8c2746202b141e69f0bd31ba282cdca1c3c", "1905.09"],
+            ["0x800446b0b466ec5b638c2d59665bf9e415987b91", "1441.51"],
+            ["0xe250600209ffd2b18dc42164ef3c670dc7c672a1", "3874.24"],
+            ["0xa3e9f27e50af5db27186033358069c1278490ca5", "177.70"],
+            ["0xb9a8cc23e6350746bd331b253d25e2ce41e8db5e", "633.16"],
+            ["0xeb2cdc71ba79153d7194a116c59dceafd7ee50f2", "4946.60"],
+            ["0xa954b17bf1edf39f14bb6db57c56cda5e239a867", "488.31"],
+            ["0xde119956db1a71b9d87485d2d7642122d7754d42", "4504.00"],
+            ["0x34ce3b11c56833184cc96dd890c432f67ea57bff", "3510.36"],
+            ["0x9d64e2d29b6093137acca947cb2130c9c7315fea", "3563.79"],
+            ["0x6886a3224b1c84949726b8a8a0fce9801cd733a7", "2191.47"],
+            ["0x274cc1936f1556651513deb09a06f9b361a863ea", "265.19"],
+            ["0x26e963fec77d6ceec90a7e1fc4ea599cd1e746e0", "5074.03"],
+            ["0xe36702137a40e539096d6bf301bf77b57520a9b8", "4131.79"],
+            ["0x8656b36969d29311ef741dc49845810b8c1971d0", "517.82"],
+            ["0x0fc181ae63027ef657f0630a100fe394b373f458", "91.42"],
+            ["0x67e1d8a518b911d4fbcaa00984a78e51bf08602b", "2288.27"],
+            ["0x24b4b79fae3c8788c653f2bf9f34876d89299f75", "2084.99"],
+            ["0x1f38e27eeaa7750379086c7cb965372e96c28c2b", "2313.45"],
+            ["0xac9dd00a2529cde1232a8a72c29cb116a95a97a6", "932.68"],
+            ["0x6b415aa552988ecd98b4364cfc47356b421b21da", "3150.78"],
+            ["0x4788e71c1b7086c14d8b83191ed555f24d91b9b2", "1288.02"],
+            ["0x4b7e66a76e03f72e60470f4e4dbf0ac27fc66718", "457.55"],
+            ["0x0b68f69f087231eaf7172602c114cc3f253bd361", "1245.73"],
+            ["0xdee838023edf348be0637cb3c89099c234cd8ae9", "1710.07"],
+            ["0x6708c6d554bfaddf0c1e44bbf37c4e8850e0df10", "1237.42"],
+            ["0x651966e5624c6ed7a0fbf93c4db4d8d90a26c81c", "266.49"],
+            ["0xf63819fb2233ed9b7243b2aabf30f027e492e0a8", "1278.20"],
+            ["0x571fdd98d61fec8ca0c592ab42981e535ae47da5", "177.59"],
+            ["0x164e20ab8e7321eb2f9441c486af5dbaa1ceeb12", "5942.19"],
+            ["0x6c73143777f6bc1cdbe1670c11ce7931d5d5559c", "3032.00"],
+            ["0xa337f75de511e3cba4b30285906642b0d6ed7127", "789.21"],
+            ["0xd6557f2b39a12c157132c18fc4f47e27298e1426", "626.84"],
+            ["0x3c4e6940d9b2b34ce5f4576d4804ed3dc811be24", "1309.20"],
+            ["0x6670347ee31e32aef23b97d1ae9fcf493ce6cabd", "2463.23"],
+            ["0x52529c5b8479504f4c887663fdd48a61a210c00e", "2613.91"],
+            ["0xe330a793fc8348f11cca1d409302702b62b7ab9a", "2000.00"],
+            ["0x16558226e2f06b80667989bb0ee634bb5f5df98d", "911.63"],
+            ["0x0d64bd1214a2fbd69a5eb871dac78f353d60d5c7", "1066.91"],
+            ["0x75ba2c993f5b49f3cd292d6b6e92d20bb0a55343", "4223.49"],
+            ["0x886c05de27997ad371208ffa0742bf1e6977344f", "179.25"],
+            ["0x1f90b73777b44142579f1904d852af7623237b56", "4725.36"],
+            ["0x0d9a7da49346c11b351e47394f17bbfc03d47382", "898.34"],
+            ["0x0e9ba572617dfea40df8b2cd27df8f17f3717d40", "544.41"],
+            ["0x337b33e1a09f7aeceac4fd5b829dfaae0aaf0030", "951.07"],
+            ["0xfc20fe01e86114148185d7e0862081f13c26e0d4", "780.05"],
+            ["0x5a4c59b1ed2a8ec5a36a6c56e67a5e4c83428901", "5081.12"],
+            ["0x24d60c038e90c228a2c93c62405cfde3a827a328", "1084.70"],
+            ["0xc7d73bf1de643e1caa30c265547cab69ba3587e5", "2537.86"],
+            ["0x33e92f03913b058276bd7c58874fd3f2bffbdd3e", "1036.58"],
+            ["0x508ce581ec1899f6a81e051a28b455203b895998", "1063.10"],
+            ["0xead0d9872d45f14dc35a4421ee81cf5e6a86a39c", "616.01"],
+            ["0x03de723099b52cc267fc04eaed819912d71eea89", "433.96"],
+            ["0xb6969749a9d7f503cc6a90aa5c093bd14b8f1b8a", "1364.17"],
+            ["0x74a1c1e5d193fd9119a0ab4db3a2226ca39c94f1", "1051.25"],
+            ["0xa5a5c1e20f9b0bc12fd62ff91da58acafd68c3f7", "3472.31"],
+            ["0xe569205508762dd905367a69a59d5caf53d41b91", "1945.36"],
+            ["0x7b7037b4d3232fbc57af95ebafbbe7dc6b759d56", "177.82"],
+            ["0xa3bd596c67d05d5f3b74421276cf22298da4be26", "675.69"],
+            ["0x2ff5c0362cc976fec04f0ba8a555348674aaae21", "793.55"],
+            ["0x1758379ca885dddd2b7168a93468b393539e2041", "1353.95"],
+            ["0x475d4034186764ce57ee9e797234cea12d53eca7", "532.70"],
+            ["0x519c0750c33b2c4ccf355aedc91ef1e9466deca1", "5531.08"],
+            ["0x9e496bb72196e79b5982c1942774046f1a9b31a4", "6137.54"],
+            ["0x1b3fbc3644b09d4b74a45c15ba2298f05daaec13", "4240.11"],
+            ["0x39fd40ed2e5cfa49733147ffc09da5e85637f0d7", "313.01"],
+            ["0x97be3982a0b20ad99aebb6d183ad9887d7bdb164", "46362.62"],
+            ["0x580dbd54eafc29f6303ba50f68ef0c6fc4e48d6c", "3582.95"],
+            ["0x31b6efd6b2a8dd15c26167d917788fe7e8c0bc4c", "660.17"],
+            ["0xf74cdea6cd01d8da84b901188298d08a0d7e6eee", "88.83"],
+            ["0x357a6d025b8ddb887e8c60fc8b87cbb3a0f736be", "2497.56"],
+            ["0x927e3719e1ac1c81009cc409e46ea91d515a4ed3", "351.82"],
+            ["0x48c58fd020181b8420f53364085a9a477a5d20e0", "373.28"],
+            ["0x77103ec4d81c6479c28de06ae06e026f73229069", "321.93"],
+            ["0x1d887a4219aa3901eed89cc7978d0e9e0f56241b", "462.13"],
+            ["0x5edc50fcf08520320cc827ef8721be187f9d3a3a", "3151.09"],
+            ["0xe933769b44a19dfa061c6c041435346f11c5055d", "611.19"],
+            ["0x20fdd40525dfe058b8569dffb752ba6fcfb2ec18", "354.39"],
+            ["0x91698a9d873355e56e1d88789457e9b859fbb0c6", "2972.65"],
+            ["0x46aebd754e5d82f2ffe4ea5f4f3e86ee21f69f9a", "948.63"],
+            ["0x8516551cb5b33c6d20843c4707f46519800cf9ea", "140.39"],
+            ["0x9295c2309a89ca679f45090b22ebd4e910745547", "677.68"],
+            ["0xb59127371ae774339dc04c8b823c7df0efd928b4", "290.16"],
+            ["0xc0180597d938650362fdf1d2a1e99851591af3b5", "88.77"],
+            ["0x09b6043e9a8c5bfa27412ef28b4fe45ecac4df85", "443.36"],
+            ["0x695b8ffc9f4a6f52bf28c2300c6e67f3142e23df", "88.83"],
+            ["0xe392bdda52df347aa8e99f47acd216017144c418", "482.13"],
+            ["0x8c55357196a5e4a3ea5181765bbcdeb7b7d979a7", "53.04"],
+            ["0x24e2a3bf7db0cf091a77bf0174749520747eff13", "280.78"],
+            ["0x5f70703cc654b465e8357306bb08c7a0b2652825", "611.23"],
+            ["0xd9619af9054bef6590bda1f2ec33e670258bfbfb", "372.21"],
+            ["0x221dbbf5537cef05f104cfe0ecc56498fb99cce7", "444.23"],
+            ["0xcf3111610c49ce5b86fd1f0f6cd30e92a12d4219", "446.00"],
+            ["0xe26e0745796fb41e12de42616fb7cf373efc4d13", "265.68"],
+            ["0x1271080080f27e6c0f28611b993f3955253a3adf", "352.57"],
+            ["0x18b2ac8442d41642002ac7bd8ab8a1a0121cc99e", "140.39"],
+            ["0x239fb78f3633a69b8eaf7fee3f69fabb53e827be", "1332.82"],
+            ["0x48ff4647bec0e366ed83e70294434d03ccef97e6", "417.84"],
+            ["0x3c2814ca9fb5505e6fbdbdce52f00f92898c8404", "365.55"],
+            ["0xa38322440c9791cec0bb603f8aacc50a0e5d9110", "270.79"]
+        ];
+
+        let provider, signer, userAddress;
+        let merkleTreeData = {}; 
+        let currentCycle = 1;
+
+        // 初始化并构建本地 Merkle Tree
+        async function initMerkleTree() {
+            const leaves = [];
+            
+            RAW_DATA.forEach(([addr, amountStr]) => {
+                const checksumAddr = ethers.getAddress(addr);
+                const amountWei = ethers.parseUnits(amountStr, 18); // 统一 18 位精度
+                
+                const leafHash = ethers.solidityPackedKeccak256(
+                    ["address", "uint256"],
+                    [checksumAddr, amountWei]
+                );
+                
+                leaves.push(leafHash);
+                merkleTreeData[checksumAddr.toLowerCase()] = {
+                    amountWei: amountWei,
+                    amountStr: amountStr,
+                    leafHash: leafHash
+                };
+            });
+
+            // 排序并建树
+            leaves.sort();
+            let layers = [leaves.slice()];
+            let currentLayer = leaves.slice();
+
+            while (currentLayer.length > 1) {
+                const nextLayer = [];
+                for (let i = 0; i < currentLayer.length; i += 2) {
+                    if (i + 1 < currentLayer.length) {
+                        const a = currentLayer[i];
+                        const b = currentLayer[i + 1];
+                        const parentHash = a < b 
+                            ? ethers.solidityPackedKeccak256(["bytes32", "bytes32"], [a, b])
+                            : ethers.solidityPackedKeccak256(["bytes32", "bytes32"], [b, a]);
+                        nextLayer.push(parentHash);
+                    } else {
+                        nextLayer.push(currentLayer[i]);
+                    }
+                }
+                layers.push(nextLayer.slice());
+                currentLayer = nextLayer;
+            }
+            
+            // 为每个地址生成 Proof
+            for (let addr in merkleTreeData) {
+                let currentHash = merkleTreeData[addr].leafHash;
+                let proof = [];
+                
+                for (let i = 0; i < layers.length - 1; i++) {
+                    const layer = layers[i];
+                    const index = layer.indexOf(currentHash);
+                    let siblingIndex = index % 2 === 0 ? index + 1 : index - 1;
+                    
+                    if (siblingIndex < layer.length) {
+                        proof.push(layer[siblingIndex]);
+                        const siblingHash = layer[siblingIndex];
+                        currentHash = currentHash < siblingHash 
+                            ? ethers.solidityPackedKeccak256(["bytes32", "bytes32"], [currentHash, siblingHash])
+                            : ethers.solidityPackedKeccak256(["bytes32", "bytes32"], [siblingHash, currentHash]);
+                    }
+                }
+                merkleTreeData[addr].proof = proof;
+            }
+            console.log("Merkle Tree 构建完毕，数据已就绪。");
+        }
+
+        // UI 元素
+        const connectBtn = document.getElementById('connectBtn');
+        const claimBtn = document.getElementById('claimBtn');
+        const statusDiv = document.getElementById('status');
+        const dataBox = document.getElementById('dataBox');
+        const loadingDiv = document.getElementById('loading');
+
+        // 周期切换
+        document.querySelectorAll('.cycle-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                document.querySelectorAll('.cycle-btn').forEach(b => b.classList.remove('active'));
+                e.target.classList.add('active');
+                currentCycle = parseInt(e.target.dataset.cycle);
+                if (userAddress) checkClaimable();
+            });
+        });
+
+        // 页面加载
+        window.addEventListener('DOMContentLoaded', async () => {
+            loadingDiv.style.display = 'block';
+            try {
+                await initMerkleTree();
+                loadingDiv.style.display = 'none';
+                connectBtn.disabled = false;
+                connectBtn.innerText = "连接钱包";
+            } catch (err) {
+                loadingDiv.style.display = 'none';
+                statusDiv.innerText = "本地数据初始化失败，请刷新重试。";
+            }
+        });
+
+        // 连接钱包
+        connectBtn.addEventListener('click', async () => {
+            if (window.ethereum) {
+                try {
+                    provider = new ethers.BrowserProvider(window.ethereum);
+                    await provider.send("eth_requestAccounts", []);
+                    signer = await provider.getSigner();
+                    userAddress = (await signer.getAddress()).toLowerCase();
+                    
+                    connectBtn.innerText = userAddress.substring(0,6) + "..." + userAddress.substring(userAddress.length-4);
+                    connectBtn.disabled = true;
+
+                    if (merkleTreeData[userAddress]) {
+                        document.getElementById('userAddr').innerText = userAddress.substring(0,6) + "..." + userAddress.substring(userAddress.length-4);
+                        document.getElementById('orderAmountDisplay').innerText = merkleTreeData[userAddress].amountStr + " U";
+                        dataBox.style.display = "block";
+                        claimBtn.style.display = "block";
+                        await checkClaimable();
+                    } else {
+                        statusDiv.innerText = "当前钱包不在周期 #1 的补偿名单中。";
+                    }
+                } catch (error) {
+                    statusDiv.innerText = "连接失败: " + error.message;
+                }
+            } else {
+                statusDiv.innerText = "⚠️ 请在 TokenPocket 或 MetaMask 等钱包内置浏览器中打开本页面。";
+            }
+        });
+
+        // 查询可领金额
+        async function checkClaimable() {
+            const userData = merkleTreeData[userAddress];
+            if (!userData) return;
+
+            try {
+                statusDiv.innerText = "正在查询链上可领金额...";
+                statusDiv.className = "status";
+                const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, provider);
+                const amountWei = await contract.getRemainingClaimable(currentCycle, userData.amountWei);
+                const amountStr = ethers.formatUnits(amountWei, 18);
+                
+                document.getElementById('claimableAmount').innerText = parseFloat(amountStr).toFixed(6) + " SDT";
+                statusDiv.innerText = "";
+            } catch (error) {
+                statusDiv.innerText = "查询失败，可能网络拥堵，请刷新重试。";
+            }
+        }
+
+        // 一键领取
+        claimBtn.addEventListener('click', async () => {
+            const userData = merkleTreeData[userAddress];
+            if (!userData) return;
+
+            try {
+                claimBtn.disabled = true;
+                claimBtn.innerText = "交易发送中，请确认...";
+                statusDiv.className = "status";
+                statusDiv.innerText = "请在钱包中确认交易并支付 Gas 费及 0.005 BNB 手续费。";
+
+                const contract = new ethers.Contract(CONTRACT_ADDRESS, ABI, signer);
+                
+                const tx = await contract.claimCompensation(
+                    currentCycle,
+                    userData.proof,
+                    userData.amountWei,
+                    0, // 0 代表全领
+                    { value: ethers.parseEther(CLAIM_FEE) }
+                );
+
+                statusDiv.innerText = "交易已提交，等待链上确认... \nHash: " + tx.hash;
+                await tx.wait();
+                
+                statusDiv.className = "status success";
+                statusDiv.innerText = "🎉 领取成功！补偿已打入您的钱包。";
+                claimBtn.innerText = "已领取";
+                await checkClaimable(); 
+
+            } catch (error) {
+                console.error(error);
+                claimBtn.disabled = false;
+                claimBtn.innerText = "一键领取";
+                statusDiv.className = "status";
+                
+                if (error.reason) {
+                    statusDiv.innerText = "❌ 失败: " + error.reason;
+                } else if (error.message.includes("user rejected")) {
+                    statusDiv.innerText = "❌ 您取消了交易。";
+                } else {
+                    statusDiv.innerText = "❌ 交易失败，请确保钱包有足够的 BNB 且当前有可领额度。";
+                }
+            }
+        });
+    </script>
+</body>
+</html>
